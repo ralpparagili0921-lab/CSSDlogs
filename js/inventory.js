@@ -1,0 +1,858 @@
+// ============================================================
+// INSTRUMENT INVENTORY — master list of sets and individual instruments.
+//
+//   * Every set and every instrument gets an internal code from the database
+//     (SET-0001, INS-000123). The manufacturer's case number / engraved serial
+//     are separate, optional fields.
+//   * State only changes through history events (added to set, missing,
+//     repair, discard ...); the database applies them. See
+//     sql/migration_inventory_1.sql.
+//   * Who may do what:
+//       edit the master (receive, add/remove pieces, edit, void)
+//                       superuser, admin, or a ticked "inventory editor"
+//       log events (missing/found, ultrasonic)   any CSSD staff
+//       request a discard    superuser, admin or inventory editor
+//       decide a discard     a superuser who is NOT the requester
+//     These are PIN prompts + audit trail, not database permissions, until
+//     security stage 2.
+//   * Screens are in-page (not modals) so the PIN prompt never has to stack
+//     on top of another modal.
+// ============================================================
+
+const InventoryView = {
+  SOURCES: ['MSC container', 'Purchased locally', 'Donated', 'Loaner', 'Existing stock'],
+  INERT: ['Discarded', 'Voided', 'Returned to owner'],
+  AWAY: ['In cleaning', 'In repair', 'At vendor', 'Missing', 'Discard pending'],
+
+  S: { screen: 'list', tab: 'sets', setId: null, instId: null, q: '', status: '', rows: [], ultra: [] },
+  D: null,
+
+  _root() { return document.getElementById('view-inventory'); },
+  _h(s) { return UI.escapeHtml(s); },
+
+  // ---------- loading ----------
+  async render() {
+    this.S.screen = 'list';
+    this._root().innerHTML = `<div class="page-header"><div><div class="eyebrow">Master data</div><h1>Instrument Inventory</h1></div></div><div class="card card-pad empty-state">Loading…</div>`;
+    await this._refresh();
+  },
+
+  async _refresh() {
+    try {
+      const [sets, instruments, models, templates, editors, requests] = await Promise.all([
+        DB.listInstrumentSets(), DB.listInstrumentsAll(), DB.listInstrumentModels(),
+        DB.listSetTemplates(), DB.listInventoryEditors(), DB.listDiscardRequests('Pending')
+      ]);
+      this.D = { sets, instruments, models, templates, editors, requests };
+      this._index();
+    } catch (e) {
+      const notInstalled = e && (e.code === '42P01' || e.code === 'PGRST205' || /schema cache|does not exist/i.test(e.message || ''));
+      this._root().innerHTML = `
+        <div class="page-header"><div><div class="eyebrow">Master data</div><h1>Instrument Inventory</h1></div></div>
+        <div class="card card-pad">
+          <strong>${notInstalled ? 'The inventory tables are not installed yet.' : 'Could not load the inventory.'}</strong>
+          <div class="hint" style="margin-top:6px;">${notInstalled
+            ? 'A superuser needs to run <code>sql/migration_inventory_1.sql</code> in the Supabase SQL Editor (then reload this page).'
+            : this._h(this._err(e))}</div>
+          <div style="margin-top:12px;"><button class="btn btn-sm" id="inv-retry">Try again</button></div>
+        </div>`;
+      document.getElementById('inv-retry').addEventListener('click', () => this.render());
+      return;
+    }
+    this._draw();
+  },
+
+  _index() {
+    const D = this.D;
+    D.setById = {}; D.sets.forEach(s => { D.setById[s.id] = s; });
+    D.modelById = {}; D.models.forEach(m => { D.modelById[m.id] = m; });
+    D.instById = {}; D.bySet = {};
+    D.instruments.forEach(i => {
+      D.instById[i.id] = i;
+      if (i.current_set_id) (D.bySet[i.current_set_id] = D.bySet[i.current_set_id] || []).push(i);
+    });
+    D.tplBySet = {}; D.templates.forEach(t => { (D.tplBySet[t.set_id] = D.tplBySet[t.set_id] || []).push(t); });
+  },
+
+  _active(i) { return !this.INERT.includes(i.status); },
+  _name(i) { return (i.instrument_models && i.instrument_models.name) || (this.D.modelById[i.model_id] || {}).name || '(unknown)'; },
+  _code(i) { return (i.instrument_models && i.instrument_models.catalog_code) || (this.D.modelById[i.model_id] || {}).catalog_code || ''; },
+  _where(i) {
+    if (i.current_set_id) { const s = this.D.setById[i.current_set_id]; return s ? `${s.set_code} · ${s.name}` : 'In a set'; }
+    return i.loose_kind || (this._active(i) ? 'Not in a set' : '—');
+  },
+  _statusBadge(st) {
+    const cls = st === 'In service' ? 'badge-pass' : (['Missing', 'Discard pending'].includes(st) ? 'badge-fail' : (this.INERT.includes(st) ? 'badge-neutral' : 'badge-open'));
+    return `<span class="badge ${cls}">${this._h(st)}</span>`;
+  },
+  _serialText(i) { return i.manufacturer_serial ? this._h(i.manufacturer_serial) : '<span class="hint">not recorded</span>'; },
+
+  // ---------- permissions ----------
+  _canEdit(s) { return !!s && (s.role === 'superuser' || s.role === 'admin' || this.D.editors.includes(s.id)); },
+  _meCanEdit() { return this._canEdit(Auth.currentStaff); },
+  _meIsSuper() { return Auth.currentStaff && Auth.currentStaff.role === 'superuser'; },
+  _confirmEditor(label) {
+    return IdentityConfirm.confirm(label, {
+      filter: s => this._canEdit(s),
+      hint: 'A superuser, admin or inventory editor PIN is needed. It is recorded under the name you pick.',
+      emptyMessage: 'No inventory editor account is available to confirm this'
+    });
+  },
+  _confirmAny(label) { return IdentityConfirm.confirm(label); },
+
+  _err(e) {
+    if (!e) return 'Something went wrong';
+    const msg = String(e.message || e);
+    const blob = msg + ' ' + (e.details || '');
+    if (!e.code && /fetch|network/i.test(blob)) return 'No connection. Inventory changes need an internet connection.';
+    if (e.code === '23505') {
+      if (/model_serial/.test(blob)) return 'That serial number is already recorded for this instrument type.';
+      if (/discard_one_pending/.test(blob)) return 'A discard request is already waiting for this instrument.';
+      return 'That already exists (duplicate).';
+    }
+    return msg;
+  },
+
+  async _run(btn, label, fn, okMsg, opts) {
+    opts = opts || {};
+    const who = opts.anyone ? await this._confirmAny(label) : await this._confirmEditor(label);
+    if (!who) return false;
+    try {
+      if (btn) btn.disabled = true;
+      await fn(who);
+      UI.toast(okMsg);
+      if (opts.noRefresh !== true) await this._refresh();
+      return true;
+    } catch (e) {
+      UI.toast(this._err(e), true);
+      if (btn) btn.disabled = false;
+      return false;
+    }
+  },
+
+  _go(screen, patch) {
+    Object.assign(this.S, { screen }, patch || {});
+    this._draw();
+    this._root().scrollIntoView({ block: 'start' });
+  },
+
+  _draw() {
+    const fn = {
+      list: '_drawList', set: '_drawSet', instrument: '_drawInstrument', 'receive-set': '_drawReceiveSet',
+      'add-pieces': '_drawAddPieces', 'receive-inst': '_drawReceiveInstrument', ultrasonic: '_drawUltrasonic', discards: '_drawDiscards'
+    }[this.S.screen];
+    this[fn]();
+  },
+
+  _header(title, desc, extra) {
+    return `<div class="page-header"><div><div class="eyebrow">Master data</div><h1>${this._h(title)}</h1>${desc ? `<div class="desc">${desc}</div>` : ''}</div>${extra || ''}</div>`;
+  },
+  _back(label, screen, patch) {
+    return `<button class="btn btn-sm" data-back="${screen}" style="margin-bottom:12px;">← ${this._h(label)}</button>`;
+  },
+  _wireBack(patch) {
+    const b = this._root().querySelector('[data-back]');
+    if (b) b.addEventListener('click', () => this._go(b.dataset.back, patch));
+  },
+
+  // ---------- LIST ----------
+  _stats() {
+    const D = this.D, act = D.instruments.filter(i => this._active(i));
+    let short = 0;
+    D.sets.filter(s => s.status !== 'Retired').forEach(s => {
+      const have = {}; (D.bySet[s.id] || []).forEach(i => { have[i.model_id] = (have[i.model_id] || 0) + 1; });
+      (D.tplBySet[s.id] || []).forEach(t => { short += Math.max(0, t.qty_expected - (have[t.model_id] || 0)); });
+    });
+    return {
+      sets: D.sets.filter(s => s.status !== 'Retired').length,
+      inSets: act.filter(i => i.current_set_id).length,
+      loose: act.filter(i => !i.current_set_id).length,
+      noSerial: act.filter(i => !i.manufacturer_serial).length,
+      short,
+      away: act.filter(i => this.AWAY.includes(i.status)).length
+    };
+  },
+
+  _drawList() {
+    const D = this.D, st = this._stats(), edit = this._meCanEdit(), S = this.S;
+    const pending = D.requests.length;
+    this._root().innerHTML = `
+      ${this._header('Instrument Inventory', 'Every set and every instrument, with its own code, serial, status and history.')}
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px;">
+        ${edit ? `<button class="btn btn-primary" id="inv-recv-set">Receive a set</button><button class="btn" id="inv-recv-inst">Receive an instrument</button>` : ''}
+        <button class="btn" id="inv-ultra">Log an ultrasonic load</button>
+        ${pending ? `<button class="btn btn-danger" id="inv-discards">Discard requests <span class="count">${pending}</span></button>` : ''}
+      </div>
+      <div class="kpi-grid">
+        <div class="card kpi-card"><div class="label">Sets</div><div class="value">${st.sets}</div><div class="sub">${st.inSets} pieces in sets</div></div>
+        <div class="card kpi-card"><div class="label">Not in a set</div><div class="value">${st.loose}</div><div class="sub">spare, pouched or loose</div></div>
+        <div class="card kpi-card"><div class="label">Serial not recorded</div><div class="value">${st.noSerial}</div><div class="sub">pieces still to be filled in</div></div>
+        <div class="card kpi-card"><div class="label">Short of standard</div><div class="value">${st.short}</div><div class="sub">pieces missing from set lists</div></div>
+        <div class="card kpi-card"><div class="label">Away or unavailable</div><div class="value">${st.away}</div><div class="sub">in cleaning, repair, vendor, missing</div></div>
+      </div>
+      <div class="radio-row" id="inv-tabs" style="margin-bottom:12px;">
+        <button class="radio-chip ${S.tab === 'sets' ? 'active-good' : ''}" data-tab="sets">Sets</button>
+        <button class="radio-chip ${S.tab === 'instruments' ? 'active-good' : ''}" data-tab="instruments">Instruments</button>
+      </div>
+      <div class="card card-pad" style="margin-bottom:14px;display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;">
+        <div class="field" style="flex:2;min-width:200px;margin-bottom:0;"><label>Search</label>
+          <input type="text" id="inv-q" value="${this._h(S.q)}" placeholder="${S.tab === 'sets' ? 'Set code, name, case number or a piece in it…' : 'INS code, name, serial or catalog code…'}"></div>
+        ${S.tab === 'instruments' ? `<div class="field" style="margin-bottom:0;"><label>Status</label><select id="inv-status"><option value="">All</option>${['In service', 'In cleaning', 'In repair', 'At vendor', 'Missing', 'Discard pending', 'Discarded', 'Voided', 'Returned to owner'].map(x => `<option ${S.status === x ? 'selected' : ''}>${x}</option>`).join('')}</select></div>` : ''}
+      </div>
+      <div id="inv-table"></div>`;
+    const root = this._root();
+    root.querySelectorAll('#inv-tabs [data-tab]').forEach(b => b.addEventListener('click', () => { S.tab = b.dataset.tab; S.q = ''; S.status = ''; this._drawList(); }));
+    const q = root.querySelector('#inv-q');
+    q.addEventListener('input', () => { S.q = q.value; this._drawTable(); });
+    const stSel = root.querySelector('#inv-status');
+    if (stSel) stSel.addEventListener('change', () => { S.status = stSel.value; this._drawTable(); });
+    const on = (id, fn) => { const el = root.querySelector('#' + id); if (el) el.addEventListener('click', fn); };
+    on('inv-recv-set', () => { S.rows = [this._blankRow()]; this._go('receive-set'); });
+    on('inv-recv-inst', () => this._go('receive-inst'));
+    on('inv-ultra', () => { S.ultra = []; this._go('ultrasonic'); });
+    on('inv-discards', () => this._go('discards'));
+    this._drawTable();
+  },
+
+  _drawTable() {
+    const D = this.D, S = this.S, q = S.q.trim().toLowerCase(), el = document.getElementById('inv-table');
+    if (!el) return;
+    if (S.tab === 'sets') {
+      const rows = D.sets.filter(s => {
+        if (!q) return true;
+        const names = (D.bySet[s.id] || []).map(i => this._name(i)).join(' ');
+        return [s.set_code, s.name, s.manufacturer_case_number, s.specialty, names].join(' ').toLowerCase().includes(q);
+      });
+      el.innerHTML = rows.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>Code</th><th>Set</th><th>Case no.</th><th>Pieces</th><th>Status</th><th>Source</th></tr></thead>
+        <tbody>${rows.map(s => {
+          const have = (D.bySet[s.id] || []).length;
+          const exp = (D.tplBySet[s.id] || []).reduce((a, t) => a + t.qty_expected, 0);
+          const diff = exp ? have - exp : 0;
+          return `<tr data-set="${s.id}" style="cursor:pointer;"><td><strong>${this._h(s.set_code)}</strong></td><td>${this._h(s.name)}</td>
+            <td>${this._h(s.manufacturer_case_number) || '<span class="hint">—</span>'}</td>
+            <td>${have}${exp ? ` <span class="hint">of ${exp}</span>` : ''}${diff < 0 ? ` <span class="badge badge-fail">${diff}</span>` : (diff > 0 ? ` <span class="badge badge-open">+${diff}</span>` : '')}</td>
+            <td>${s.status === 'Active' ? '<span class="badge badge-pass">Active</span>' : `<span class="badge badge-neutral">${this._h(s.status)}</span>`}</td>
+            <td>${this._h(s.source)}</td></tr>`;
+        }).join('')}</tbody></table></div>` : `<div class="card card-pad empty-state">${D.sets.length ? 'No set matches that search.' : 'No sets yet.'}</div>`;
+      el.querySelectorAll('[data-set]').forEach(tr => tr.addEventListener('click', () => this._go('set', { setId: tr.dataset.set })));
+    } else {
+      const LIMIT = 300;
+      const all = D.instruments.filter(i => {
+        if (S.status && i.status !== S.status) return false;
+        if (!S.status && false) return false;
+        if (!q) return true;
+        return [i.internal_code, this._name(i), i.manufacturer_serial, this._code(i), this._where(i)].join(' ').toLowerCase().includes(q);
+      });
+      const rows = all.slice(0, LIMIT);
+      el.innerHTML = rows.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>Code</th><th>Instrument</th><th>Serial</th><th>Where</th><th>Status</th><th>Cycles</th></tr></thead>
+        <tbody>${rows.map(i => `<tr data-inst="${i.id}" style="cursor:pointer;"><td><strong>${this._h(i.internal_code)}</strong></td>
+          <td>${this._h(this._name(i))}${this._code(i) ? ` <span class="hint">${this._h(this._code(i))}</span>` : ''}</td>
+          <td>${this._serialText(i)}</td><td>${this._h(this._where(i))}</td><td>${this._statusBadge(i.status)}</td><td>${i.cycle_count}</td></tr>`).join('')}</tbody></table></div>
+        ${all.length > LIMIT ? `<div class="hint" style="margin-top:8px;">Showing the first ${LIMIT} of ${all.length}. Narrow the search to see the rest.</div>` : ''}`
+        : `<div class="card card-pad empty-state">${D.instruments.length ? 'No instrument matches.' : 'No instruments yet.'}</div>`;
+      el.querySelectorAll('[data-inst]').forEach(tr => tr.addEventListener('click', () => this._go('instrument', { instId: tr.dataset.inst, setId: null })));
+    }
+  },
+
+  // ---------- history text ----------
+  _setLabel(id) { const s = this.D.setById[id]; return s ? `${s.set_code} (${s.name})` : 'a set'; },
+  _evText(e) {
+    const d = e.details || {}, note = e.note ? ` — ${e.note}` : '';
+    switch (e.event_type) {
+      case 'received': return `Received${d.source ? ' · ' + d.source : ''}${d.received_on ? ' · ' + UI.fmtDate(d.received_on) : ''}${note}`;
+      case 'added_to_set': return `Added to ${this._setLabel(e.to_set_id)} (${e.add_reason || 'added'})${note}`;
+      case 'removed_from_set': return `Taken out of ${e.set_id ? this._setLabel(e.set_id) : 'its set'}${note}`;
+      case 'status_change': return `Status changed to ${e.to_status}${note}`;
+      case 'ultrasonic': return `Ultrasonic cleaning${d.load ? ' · ' + d.load : ''}`;
+      case 'repair_out': return `Sent out for repair/sharpening${e.to_status === 'At vendor' ? ' (outside vendor)' : ''}${note}`;
+      case 'repair_in': return `Back from repair/sharpening${note}`;
+      case 'maint_out': return `Sent out for ${d.action ? d.action.replace(/^For /, '').toLowerCase() : 'maintenance'}${note}`;
+      case 'maint_in': return `Back from ${d.action ? d.action.replace(/^For /, '').toLowerCase() : 'maintenance'}${note}`;
+      case 'missing': return `Reported missing${note}`;
+      case 'found': return `Found${note}`;
+      case 'cycle': return 'Went through a sterilization cycle';
+      case 'count_check': return `Count check${note}`;
+      case 'discard_requested': return `Discard requested${note}`;
+      case 'discard_approved': return `Discard approved${note}`;
+      case 'discard_rejected': return `Discard rejected${note}`;
+      case 'voided': return `Entry voided (entered in error)${note}`;
+      case 'returned_to_owner': return `Returned to its owner${note}`;
+      case 'edited': return 'Details edited' + (d.to ? ': ' + Object.keys(d.to).map(k => `${k.replace(/_/g, ' ')} ${d.from && d.from[k] != null ? d.from[k] : '—'} → ${d.to[k] == null ? '—' : d.to[k]}`).join('; ') : '');
+      default: return e.event_type;
+    }
+  },
+  _historyHtml(events) {
+    if (!events.length) return '<div class="hint">No history yet.</div>';
+    return events.map((e, i) => `
+      <div style="padding:9px 0;${i ? 'border-top:1px solid var(--line);' : ''}">
+        <div style="display:flex;justify-content:space-between;gap:4px 12px;flex-wrap:wrap;">
+          <span>${this._h(this._evText(e))}</span><span class="hint">${this._h(e.actor_name)} · ${UI.fmtDateTime(e.created_at)}</span>
+        </div>
+      </div>`).join('');
+  },
+  async _loadHistory(target, query) {
+    const el = document.getElementById(target);
+    try { el.innerHTML = this._historyHtml(await DB.listInstrumentEvents(query)); }
+    catch (e) { el.innerHTML = `<div class="hint">Could not load history (${this._h(this._err(e))}).</div>`; }
+  },
+
+  // ---------- SET DETAIL ----------
+  _drawSet() {
+    const D = this.D, set = D.setById[this.S.setId], edit = this._meCanEdit();
+    if (!set) { this._go('list'); return; }
+    const members = (D.bySet[set.id] || []).slice().sort((a, b) => this._name(a).localeCompare(this._name(b)));
+    const have = {}; members.forEach(i => { have[i.model_id] = (have[i.model_id] || 0) + 1; });
+    const tpl = D.tplBySet[set.id] || [];
+    const tplIds = new Set(tpl.map(t => t.model_id));
+    const std = tpl.map(t => ({ model: D.modelById[t.model_id], exp: t.qty_expected, got: have[t.model_id] || 0 }))
+      .concat(Object.keys(have).filter(m => !tplIds.has(m)).map(m => ({ model: D.modelById[m], exp: 0, got: have[m] })))
+      .sort((a, b) => ((a.model || {}).name || '').localeCompare((b.model || {}).name || ''));
+    const issues = std.filter(r => r.exp !== r.got);
+    this._root().innerHTML = `
+      ${this._back('All sets', 'list')}
+      ${this._header(set.name, `<span class="badge badge-neutral">${this._h(set.set_code)}</span> ${set.status !== 'Active' ? `<span class="badge badge-neutral">${this._h(set.status)}</span>` : ''}`)}
+      <div class="card card-pad" style="margin-bottom:16px;">
+        <div class="form-grid">
+          <div><div class="hint">Manufacturer case number</div>${this._h(set.manufacturer_case_number) || '—'}</div>
+          <div><div class="hint">Specialty</div>${this._h(set.specialty) || '—'}</div>
+          <div><div class="hint">Source</div>${this._h(set.source)}${set.source_note ? ' · ' + this._h(set.source_note) : ''}</div>
+          <div><div class="hint">Received</div>${set.received_on ? UI.fmtDate(set.received_on) : 'date unknown (existing stock)'}</div>
+          ${set.notes ? `<div class="field-full"><div class="hint">Notes</div>${this._h(set.notes)}</div>` : ''}
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;">
+          ${edit && set.status === 'Active' ? `<button class="btn btn-primary btn-sm" id="set-add">Add pieces</button><button class="btn btn-sm" id="set-edit">Edit details</button>` : ''}
+          ${edit && set.status === 'Active' && !tpl.length && members.length ? `<button class="btn btn-sm" id="set-std">Use current contents as the standard list</button>` : ''}
+          ${edit && set.status === 'Active' && !members.length ? `<button class="btn btn-sm" id="set-retire">Retire this set</button>` : ''}
+          ${edit && set.status === 'Retired' ? `<button class="btn btn-sm" id="set-unretire">Make active again</button>` : ''}
+          <button class="btn btn-sm" id="set-ultra">Log an ultrasonic load with this set</button>
+        </div>
+      </div>
+
+      <div class="section-title">Contents against the standard list <span class="count">${members.length} piece${members.length === 1 ? '' : 's'}</span></div>
+      ${!tpl.length ? `<div class="card card-pad hint">No standard list yet, so there is nothing to compare against.${edit && members.length ? ' Use the button above to take the current contents as the standard.' : ''}</div>` :
+        (issues.length ? `<div class="card card-pad pending-highlight" style="margin-bottom:10px;"><strong>${issues.length} difference${issues.length === 1 ? '' : 's'} from the standard</strong>
+          ${issues.map(r => `<div>${this._h((r.model || {}).name)}: ${r.exp ? `expected ${r.exp}` : 'not on the standard list'}, in set ${r.got}</div>`).join('')}</div>`
+          : `<div class="card card-pad"><span class="badge badge-pass">Complete</span> every piece on the standard list is in the set.</div>`)}
+
+      <div class="section-title">Pieces</div>
+      ${members.length ? `<div class="table-wrap"><table><thead><tr><th>Code</th><th>Instrument</th><th>Serial</th><th>Status</th><th>Cycles</th></tr></thead>
+        <tbody>${members.map(i => `<tr data-inst="${i.id}" style="cursor:pointer;"><td><strong>${this._h(i.internal_code)}</strong></td>
+          <td>${this._h(this._name(i))}${this._code(i) ? ` <span class="hint">${this._h(this._code(i))}</span>` : ''}</td>
+          <td>${this._serialText(i)}</td><td>${this._statusBadge(i.status)}</td><td>${i.cycle_count}</td></tr>`).join('')}</tbody></table></div>`
+        : '<div class="card card-pad empty-state">No pieces in this set.</div>'}
+
+      <div class="section-title">History</div>
+      <div class="card card-pad" id="set-history">Loading…</div>`;
+    const root = this._root(), on = (id, fn) => { const el = root.querySelector('#' + id); if (el) el.addEventListener('click', fn); };
+    this._wireBack();
+    root.querySelectorAll('[data-inst]').forEach(tr => tr.addEventListener('click', () => this._go('instrument', { instId: tr.dataset.inst })));
+    on('set-add', () => { this.S.rows = [this._blankRow()]; this._go('add-pieces'); });
+    on('set-ultra', () => { this.S.ultra = [{ kind: 'set', id: set.id }]; this._go('ultrasonic'); });
+    on('set-edit', () => this._editSetDialog(set));
+    on('set-std', e => this._run(e.target, 'Save the standard list', async () => {
+      const counts = {}; members.forEach(i => { counts[i.model_id] = (counts[i.model_id] || 0) + 1; });
+      for (const mid of Object.keys(counts)) await DB.setStandardQty(set.id, mid, counts[mid]);
+    }, 'Standard list saved'));
+    on('set-retire', e => this._run(e.target, 'Retire this set', who => DB.editInventorySet(set, { status: 'Retired' }, who), 'Set retired'));
+    on('set-unretire', e => this._run(e.target, 'Reactivate this set', who => DB.editInventorySet(set, { status: 'Active' }, who), 'Set is active again'));
+    this._loadHistory('set-history', { setId: set.id });
+  },
+
+  _editSetDialog(set) {
+    UI.showModal(`
+      <h3>Edit ${this._h(set.set_code)}</h3>
+      <div class="field"><label>Set name</label><input id="es-name" value="${this._h(set.name)}"></div>
+      <div class="field"><label>Manufacturer case number <span class="hint">optional</span></label><input id="es-case" value="${this._h(set.manufacturer_case_number)}"></div>
+      <div class="field"><label>Specialty <span class="hint">optional</span></label><input id="es-spec" value="${this._h(set.specialty)}"></div>
+      <div class="field"><label>Notes <span class="hint">optional</span></label><textarea id="es-notes">${this._h(set.notes)}</textarea></div>
+      <div class="modal-actions"><button class="btn" id="es-cancel">Cancel</button><button class="btn btn-primary" id="es-save">Save</button></div>`);
+    document.getElementById('es-cancel').addEventListener('click', () => UI.closeModal());
+    document.getElementById('es-save').addEventListener('click', async () => {
+      const patch = {
+        name: document.getElementById('es-name').value.trim(),
+        manufacturer_case_number: document.getElementById('es-case').value.trim() || null,
+        specialty: document.getElementById('es-spec').value.trim() || null,
+        notes: document.getElementById('es-notes').value.trim() || null
+      };
+      if (!patch.name) { UI.toast('The set needs a name', true); return; }
+      UI.closeModal();   // one modal at a time: close before the PIN prompt
+      const changed = {}; Object.keys(patch).forEach(k => { if ((set[k] || null) !== patch[k]) changed[k] = patch[k]; });
+      if (!Object.keys(changed).length) return;
+      await this._run(null, 'Edit a set', who => DB.editInventorySet(set, changed, who), 'Set updated');
+    });
+  },
+
+  // ---------- INSTRUMENT DETAIL ----------
+  _drawInstrument() {
+    const D = this.D, i = D.instById[this.S.instId], edit = this._meCanEdit();
+    if (!i) { this._go('list'); return; }
+    const inert = this.INERT.includes(i.status), pending = D.requests.find(r => r.instrument_id === i.id);
+    const canAsk = edit && !inert && i.status !== 'Discard pending';
+    this._root().innerHTML = `
+      ${this._back(this.S.setId && i.current_set_id ? 'Back to the set' : 'All instruments', i.current_set_id && this.S.setId ? 'set' : 'list')}
+      ${this._header(this._name(i), `<span class="badge badge-neutral">${this._h(i.internal_code)}</span> ${this._statusBadge(i.status)}`)}
+      ${pending ? `<div class="card card-pad pending-highlight" style="margin-bottom:14px;"><strong>Discard requested</strong> by ${this._h(pending.requested_by_name)} on ${UI.fmtDate(pending.requested_at)}: ${this._h(pending.reason)}
+        <div class="hint">A different superuser has to approve or reject it.</div></div>` : ''}
+      <div class="card card-pad" style="margin-bottom:16px;">
+        <div class="form-grid">
+          <div><div class="hint">Manufacturer serial (engraved)</div>${i.manufacturer_serial ? this._h(i.manufacturer_serial) : 'not recorded'}</div>
+          <div><div class="hint">Catalog code</div>${this._h(this._code(i)) || '—'}</div>
+          <div><div class="hint">Where it is</div>${this._h(this._where(i))}</div>
+          <div><div class="hint">Sterilization cycles</div>${i.cycle_count}</div>
+          <div><div class="hint">Source</div>${this._h(i.source)}${i.source_note ? ' · ' + this._h(i.source_note) : ''}</div>
+          <div><div class="hint">Received</div>${i.received_on ? UI.fmtDate(i.received_on) : 'date unknown (existing stock)'}</div>
+          ${i.notes ? `<div class="field-full"><div class="hint">Notes</div>${this._h(i.notes)}</div>` : ''}
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;">
+          ${edit && !inert ? `<button class="btn btn-primary btn-sm" id="in-edit">Edit serial / notes</button>` : ''}
+          ${i.status === 'Missing' ? `<button class="btn btn-sm" id="in-found">Mark as found</button>` : (!inert && i.status !== 'Discard pending' ? `<button class="btn btn-sm" id="in-missing">Report missing</button>` : '')}
+          ${!inert && i.status !== 'Discard pending' ? `<button class="btn btn-sm" id="in-send">Send out (repair, sharpening, cleaning…)</button><button class="btn btn-sm" id="in-ultra">Ultrasonic load</button>` : ''}
+          ${edit && i.current_set_id && !inert ? `<button class="btn btn-sm" id="in-remove">Take out of its set</button>` : ''}
+          ${canAsk ? `<button class="btn btn-danger btn-sm" id="in-discard">Request discard</button>` : ''}
+          ${edit && !inert && i.status !== 'Discard pending' ? `<button class="btn btn-sm" id="in-void">Entered in error (void)</button>` : ''}
+          ${i.source === 'Loaner' && !inert && edit ? `<button class="btn btn-sm" id="in-owner">Returned to its owner</button>` : ''}
+        </div>
+      </div>
+      <div class="section-title">History</div>
+      <div class="card card-pad" id="in-history">Loading…</div>`;
+    const root = this._root(), on = (id, fn) => { const el = root.querySelector('#' + id); if (el) el.addEventListener('click', fn); };
+    root.querySelector('[data-back]').addEventListener('click', ev => this._go(ev.currentTarget.dataset.back));
+    on('in-edit', () => this._editInstrumentDialog(i));
+    on('in-missing', e => this._askReason('Report missing', 'Where was it last seen? (optional)', false, async (reason, who) => {
+      await DB.inventoryEvent({ instrument_id: i.id, set_id: i.current_set_id, event_type: 'missing', note: reason || null }, who);
+    }, 'Marked as missing', true));
+    on('in-found', e => this._run(e.target, 'Mark as found', who => DB.inventoryEvent({ instrument_id: i.id, set_id: i.current_set_id, event_type: 'found' }, who), 'Marked as found', { anyone: true }));
+    on('in-send', () => { App.pendingInstrumentPick = { instrument_id: i.id }; App.navigate('instruments'); });
+    on('in-ultra', () => { this.S.ultra = [{ kind: 'instrument', id: i.id }]; this._go('ultrasonic'); });
+    on('in-remove', () => this._removeDialog(i));
+    on('in-discard', () => this._askReason('Request a discard', 'Why should it be discarded?', true, (reason, who) => DB.requestDiscard(i, reason, who), 'Discard requested. A superuser has to approve it.'));
+    on('in-void', () => this._askReason('Void this entry', 'What was wrong with the entry?', true, (reason, who) =>
+      DB.inventoryEvent({ instrument_id: i.id, set_id: i.current_set_id, event_type: 'voided', note: reason }, who), 'Entry voided'));
+    on('in-owner', e => this._run(e.target, 'Return to its owner', who => DB.inventoryEvent({ instrument_id: i.id, event_type: 'returned_to_owner' }, who), 'Marked as returned to its owner'));
+    this._loadHistory('in-history', { instrumentId: i.id });
+  },
+
+  // A small reason dialog, then the PIN prompt (the dialog closes first).
+  _askReason(title, prompt, required, fn, okMsg, anyone) {
+    UI.showModal(`
+      <h3>${this._h(title)}</h3>
+      <div class="field"><label>${this._h(prompt)}</label><textarea id="ar-reason" rows="3"></textarea></div>
+      <div class="modal-actions"><button class="btn" id="ar-cancel">Cancel</button><button class="btn btn-primary" id="ar-ok">Continue</button></div>`);
+    document.getElementById('ar-cancel').addEventListener('click', () => UI.closeModal());
+    document.getElementById('ar-ok').addEventListener('click', async () => {
+      const reason = document.getElementById('ar-reason').value.trim();
+      if (required && !reason) { UI.toast('Please give a reason', true); return; }
+      UI.closeModal();
+      const ok = await this._run(null, title, who => fn(reason, who), okMsg, anyone ? { anyone: true } : null);
+      if (!ok) this._askAgainHint();
+    });
+  },
+  _askAgainHint() { /* the failure toast already explains; the person can tap the button again */ },
+
+  _editInstrumentDialog(i) {
+    UI.showModal(`
+      <h3>Edit ${this._h(i.internal_code)}</h3>
+      <div class="field"><label>Manufacturer serial (engraved) <span class="hint">leave blank if none is printed</span></label><input id="ei-serial" value="${this._h(i.manufacturer_serial)}"></div>
+      <div class="field"><label>Notes</label><textarea id="ei-notes">${this._h(i.notes)}</textarea></div>
+      <div class="modal-actions"><button class="btn" id="ei-cancel">Cancel</button><button class="btn btn-primary" id="ei-save">Save</button></div>`);
+    document.getElementById('ei-cancel').addEventListener('click', () => UI.closeModal());
+    document.getElementById('ei-save').addEventListener('click', async () => {
+      const serial = document.getElementById('ei-serial').value.trim() || null, notes = document.getElementById('ei-notes').value.trim() || null;
+      const patch = {};
+      if (serial !== (i.manufacturer_serial || null)) patch.manufacturer_serial = serial;
+      if (notes !== (i.notes || null)) patch.notes = notes;
+      if (serial) {
+        const dup = this.D.instruments.find(x => x.id !== i.id && x.model_id === i.model_id && (x.manufacturer_serial || '').toLowerCase() === serial.toLowerCase());
+        if (dup) { UI.toast(`That serial is already on ${dup.internal_code} (same instrument type)`, true); return; }
+      }
+      UI.closeModal();
+      if (!Object.keys(patch).length) return;
+      await this._run(null, 'Edit an instrument', who => DB.editInstrument(i, patch, who), 'Saved');
+    });
+  },
+
+  _removeDialog(i) {
+    UI.showModal(`
+      <h3>Take ${this._h(i.internal_code)} out of its set</h3>
+      <div class="field"><label>Where does it go now?</label>
+        <select id="rm-kind"><option>Spare pouched</option><option>Loose</option></select></div>
+      <div class="field"><label>Reason <span class="hint">optional</span></label><input id="rm-note"></div>
+      <div class="modal-actions"><button class="btn" id="rm-cancel">Cancel</button><button class="btn btn-primary" id="rm-ok">Continue</button></div>`);
+    document.getElementById('rm-cancel').addEventListener('click', () => UI.closeModal());
+    document.getElementById('rm-ok').addEventListener('click', async () => {
+      const kind = document.getElementById('rm-kind').value, note = document.getElementById('rm-note').value.trim();
+      UI.closeModal();
+      await this._run(null, 'Take out of a set', who => DB.inventoryEvent({
+        instrument_id: i.id, set_id: i.current_set_id, event_type: 'removed_from_set', note: note || null, details: { loose_kind: kind }
+      }, who), 'Taken out of the set');
+    });
+  },
+
+  // ---------- RECEIVE A SET / ADD PIECES (shared piece rows) ----------
+  _blankRow() { return { name: '', code: '', serial: '', noSerial: false, qty: 1 }; },
+
+  _rowsHtml() {
+    return `<datalist id="inv-models">${this.D.models.map(m => `<option value="${this._h(m.name)}" label="${this._h(m.catalog_code)}"></option>`).join('')}</datalist>
+      <div class="table-wrap"><table id="inv-rows"><thead><tr><th>Instrument name</th><th>Catalog code</th><th>Engraved serial</th><th></th><th>Qty</th><th></th></tr></thead><tbody>
+      ${this.S.rows.map((r, n) => `<tr data-n="${n}">
+        <td><input class="r-name" list="inv-models" value="${this._h(r.name)}" placeholder="e.g. Cottle Osteotome 7mm"></td>
+        <td><input class="r-code" value="${this._h(r.code)}" style="width:110px;"></td>
+        <td><input class="r-serial" value="${this._h(r.serial)}" ${r.noSerial || r.qty > 1 ? 'disabled' : ''} placeholder="${r.noSerial ? 'no serial' : (r.qty > 1 ? 'none (qty > 1)' : 'as engraved')}" style="width:140px;"></td>
+        <td><label style="white-space:nowrap;"><input type="checkbox" class="r-ns" ${r.noSerial ? 'checked' : ''}> no serial</label></td>
+        <td><input class="r-qty" type="number" min="1" max="50" value="${r.qty}" style="width:64px;"></td>
+        <td><button type="button" class="btn btn-sm r-del" title="Remove this row">×</button></td></tr>`).join('')}
+      </tbody></table></div>
+      <button type="button" class="btn btn-sm" id="inv-addrow" style="margin-top:10px;">+ Add a row</button>`;
+  },
+  _readRows() {
+    const trs = this._root().querySelectorAll('#inv-rows tbody tr');
+    if (!trs.length) return;
+    this.S.rows = Array.from(trs).map(tr => ({
+      name: tr.querySelector('.r-name').value, code: tr.querySelector('.r-code').value,
+      serial: tr.querySelector('.r-serial').value, noSerial: tr.querySelector('.r-ns').checked,
+      qty: Math.max(1, parseInt(tr.querySelector('.r-qty').value, 10) || 1)
+    }));
+  },
+  _wireRows(redraw) {
+    const root = this._root();
+    root.querySelector('#inv-addrow').addEventListener('click', () => { this._readRows(); this.S.rows.push(this._blankRow()); redraw(); });
+    root.querySelectorAll('#inv-rows tbody tr').forEach(tr => {
+      tr.querySelector('.r-del').addEventListener('click', () => { this._readRows(); this.S.rows.splice(+tr.dataset.n, 1); if (!this.S.rows.length) this.S.rows.push(this._blankRow()); redraw(); });
+      tr.querySelector('.r-ns').addEventListener('change', () => { this._readRows(); if (this.S.rows[+tr.dataset.n].noSerial) this.S.rows[+tr.dataset.n].serial = ''; redraw(); });
+      tr.querySelector('.r-qty').addEventListener('change', () => { this._readRows(); if (this.S.rows[+tr.dataset.n].qty > 1) this.S.rows[+tr.dataset.n].serial = ''; redraw(); });
+      tr.querySelector('.r-name').addEventListener('change', () => {
+        const nameEl = tr.querySelector('.r-name'), codeEl = tr.querySelector('.r-code');
+        const hits = this.D.models.filter(m => m.name.toLowerCase() === nameEl.value.trim().toLowerCase());
+        if (hits.length === 1 && !codeEl.value.trim() && hits[0].catalog_code) codeEl.value = hits[0].catalog_code;
+      });
+    });
+  },
+  // Returns {pieces, error}. Every row needs a name, and an explicit choice about the serial.
+  _collectPieces() {
+    this._readRows();
+    const pieces = [], seen = {};
+    for (let n = 0; n < this.S.rows.length; n++) {
+      const r = this.S.rows[n], blank = !r.name.trim() && !r.code.trim() && !r.serial.trim();
+      if (blank) continue;
+      if (!r.name.trim()) return { error: `Row ${n + 1}: the instrument needs a name` };
+      const serial = r.serial.trim();
+      if (!serial && !r.noSerial && r.qty === 1) return { error: `Row ${n + 1} (${r.name.trim()}): enter the engraved serial, or tick "no serial"` };
+      if (serial) {
+        const key = DB._modelKey(r.name, r.code) + '|' + serial.toLowerCase();
+        if (seen[key]) return { error: `Row ${n + 1}: serial ${serial} is entered twice for ${r.name.trim()}` };
+        seen[key] = 1;
+        const mid = (this.D.models.find(m => DB._modelKey(m.name, m.catalog_code) === DB._modelKey(r.name, r.code)) || {}).id;
+        const dup = mid && this.D.instruments.find(x => x.model_id === mid && (x.manufacturer_serial || '').toLowerCase() === serial.toLowerCase());
+        if (dup) return { error: `Row ${n + 1}: serial ${serial} is already recorded on ${dup.internal_code}` };
+      }
+      pieces.push({ name: r.name.trim(), code: r.code.trim(), serial: r.noSerial ? '' : serial, qty: r.qty });
+    }
+    if (!pieces.length) return { error: 'Add at least one piece' };
+    return { pieces };
+  },
+
+  _sourceFields(prefix, defaults) {
+    return `
+      <div class="field"><label>Source</label><select id="${prefix}-source">${this.SOURCES.map(s => `<option ${s === defaults.source ? 'selected' : ''}>${s}</option>`).join('')}</select></div>
+      <div class="field"><label>Source details <span class="hint">donor, supplier, loaner's owner… optional</span></label><input id="${prefix}-srcnote"></div>
+      <div class="field" id="${prefix}-recv-wrap"><label>Date received</label><input type="date" id="${prefix}-recv" value="${UI.todayStr()}"></div>`;
+  },
+  _wireSource(prefix) {
+    const sel = document.getElementById(prefix + '-source'), wrap = document.getElementById(prefix + '-recv-wrap');
+    const sync = () => wrap.classList.toggle('hidden', sel.value === 'Existing stock');
+    sel.addEventListener('change', sync); sync();
+  },
+  _readSource(prefix) {
+    const source = document.getElementById(prefix + '-source').value;
+    return {
+      source, source_note: document.getElementById(prefix + '-srcnote').value.trim() || null,
+      received_on: source === 'Existing stock' ? null : (document.getElementById(prefix + '-recv').value || UI.todayStr())
+    };
+  },
+
+  _drawReceiveSet() {
+    this._root().innerHTML = `
+      ${this._back('Inventory', 'list')}
+      ${this._header('Receive a set', 'A set (tray or case) with its pieces. The app assigns the set code; the manufacturer\'s case number is optional.')}
+      <div class="card card-pad">
+        <div class="form-grid">
+          <div class="field"><label>Set name</label><input id="rs-name" placeholder="e.g. Cleft and Palate Repair Set"></div>
+          <div class="field"><label>Manufacturer case number <span class="hint">optional</span></label><input id="rs-case"></div>
+          <div class="field"><label>Specialty <span class="hint">optional</span></label><input id="rs-spec"></div>
+          ${this._sourceFields('rs', { source: 'MSC container' })}
+          <div class="field field-full"><label>Notes <span class="hint">optional</span></label><textarea id="rs-notes"></textarea></div>
+        </div>
+        <div class="section-title" style="margin-top:8px;">Pieces in the set</div>
+        <div id="rs-rows"></div>
+        <label style="display:block;margin-top:14px;"><input type="checkbox" id="rs-std" checked> Use these pieces as the set's standard list</label>
+        <div class="form-actions"><button class="btn btn-primary" id="rs-save">Save set</button></div>
+      </div>`;
+    this._wireBack();
+    this._wireSource('rs');
+    const redraw = () => { document.getElementById('rs-rows').innerHTML = this._rowsHtml(); this._wireRows(redraw); };
+    redraw();
+    document.getElementById('rs-save').addEventListener('click', e => this._saveSet(e.target));
+  },
+
+  async _saveSet(btn) {
+    const name = document.getElementById('rs-name').value.trim();
+    if (!name) { UI.toast('The set needs a name', true); return; }
+    const c = this._collectPieces();
+    if (c.error) { UI.toast(c.error, true); return; }
+    const set = Object.assign({
+      name, case_number: document.getElementById('rs-case').value.trim(), specialty: document.getElementById('rs-spec').value.trim(),
+      notes: document.getElementById('rs-notes').value.trim()
+    }, this._readSource('rs'));
+    const std = document.getElementById('rs-std').checked;
+    const who = await this._confirmEditor('Receive a set');
+    if (!who) return;
+    btn.disabled = true;
+    try {
+      const res = await DB.createInventorySet(set, c.pieces, std, who);
+      UI.toast(`${res.set_code} saved with ${res.count} piece${res.count === 1 ? '' : 's'}`);
+      await this._refresh();
+      this._go('set', { setId: res.id });
+    } catch (e) {
+      btn.disabled = false;
+      if (e.createdSet) {
+        UI.toast(`The set was created as ${e.createdSet.set_code} but its pieces did not save: ${this._err(e)}. Open it and add the pieces again.`, true);
+        await this._refresh();
+        this._go('set', { setId: e.createdSet.id });
+      } else UI.toast(this._err(e), true);
+    }
+  },
+
+  _drawAddPieces() {
+    const set = this.D.setById[this.S.setId];
+    this._root().innerHTML = `
+      ${this._back('Back to the set', 'set')}
+      ${this._header('Add pieces to ' + set.name, `${this._h(set.set_code)} · each piece is logged as an additional piece of this set.`)}
+      <div class="card card-pad">
+        <div id="ap-rows"></div>
+        <label style="display:block;margin-top:14px;"><input type="checkbox" id="ap-std" ${(this.D.tplBySet[set.id] || []).length ? 'checked' : ''}> Add them to the set's standard list too</label>
+        <div class="form-actions"><button class="btn btn-primary" id="ap-save">Add to set</button></div>
+      </div>`;
+    this._wireBack();
+    const redraw = () => { document.getElementById('ap-rows').innerHTML = this._rowsHtml(); this._wireRows(redraw); };
+    redraw();
+    document.getElementById('ap-save').addEventListener('click', async e => {
+      const c = this._collectPieces();
+      if (c.error) { UI.toast(c.error, true); return; }
+      const std = document.getElementById('ap-std').checked;
+      await this._run(e.target, 'Add pieces to a set', async who => { await DB.addPiecesToExistingSet(set, c.pieces, who, std); }, 'Pieces added', { noRefresh: true })
+        .then(async ok => { if (ok) { await this._refresh(); this._go('set', { setId: set.id }); } });
+    });
+  },
+
+  // ---------- RECEIVE A SINGLE INSTRUMENT ----------
+  _drawReceiveInstrument() {
+    const sets = this.D.sets.filter(s => s.status === 'Active');
+    this._root().innerHTML = `
+      ${this._back('Inventory', 'list')}
+      ${this._header('Receive an instrument', 'Log it with the serial engraved on it, then say where it goes.')}
+      <div class="card card-pad">
+        <datalist id="inv-models">${this.D.models.map(m => `<option value="${this._h(m.name)}" label="${this._h(m.catalog_code)}"></option>`).join('')}</datalist>
+        <div class="form-grid">
+          <div class="field"><label>Instrument name</label><input id="ri-name" list="inv-models" placeholder="e.g. Cottle Osteotome 7mm"></div>
+          <div class="field"><label>Catalog code <span class="hint">optional</span></label><input id="ri-code"></div>
+          <div class="field field-full"><label>Engraved serial</label>
+            <input id="ri-serial" placeholder="as printed on the instrument">
+            <label style="display:block;margin-top:6px;"><input type="checkbox" id="ri-ns"> No serial number is printed on it</label></div>
+          <div class="field" id="ri-qty-wrap"><label>How many <span class="hint">only when there is no serial</span></label><input type="number" id="ri-qty" min="1" max="50" value="1"></div>
+          ${this._sourceFields('ri', { source: 'Purchased locally' })}
+          <div class="field field-full"><label>Notes <span class="hint">optional</span></label><input id="ri-notes"></div>
+          <div class="field field-full"><label>Where does it go?</label>
+            <div class="radio-row" id="ri-dest">
+              <button type="button" class="radio-chip active-good" data-val="spare">Spare, individually pouched</button>
+              <button type="button" class="radio-chip" data-val="loose">Loose, not in a set</button>
+              <button type="button" class="radio-chip" data-val="set">Into an existing set</button>
+            </div></div>
+          <div class="field field-full hidden" id="ri-set-wrap">
+            <label>Which set</label><select id="ri-set"><option value="">Choose a set…</option>${sets.map(s => `<option value="${s.id}">${this._h(s.set_code)} · ${this._h(s.name)}</option>`).join('')}</select>
+            <div class="radio-row" id="ri-reason" style="margin-top:8px;">
+              <button type="button" class="radio-chip active-good" data-val="additional">Additional piece</button>
+              <button type="button" class="radio-chip" data-val="replacement">Replaces a piece</button>
+            </div>
+            <div class="hidden" id="ri-repl-wrap" style="margin-top:8px;"><label>Which piece does it replace?</label><select id="ri-repl"></select>
+              <div class="hint">The replaced piece leaves the set as "Loose". Open it afterwards to report it missing or request a discard.</div></div>
+          </div>
+        </div>
+        <div class="form-actions"><button class="btn btn-primary" id="ri-save">Save</button></div>
+      </div>`;
+    this._wireBack();
+    this._wireSource('ri');
+    const root = this._root();
+    let dest = 'spare', reason = 'additional';
+    const chips = (id, cb) => { const row = root.querySelector(id); row.querySelectorAll('.radio-chip').forEach(c => c.addEventListener('click', () => { row.querySelectorAll('.radio-chip').forEach(x => x.className = 'radio-chip'); c.className = 'radio-chip active-good'; cb(c.dataset.val); sync(); })); };
+    const nsEl = root.querySelector('#ri-ns'), serialEl = root.querySelector('#ri-serial'), qtyWrap = root.querySelector('#ri-qty-wrap'), qtyEl = root.querySelector('#ri-qty');
+    const fillRepl = () => {
+      const sid = root.querySelector('#ri-set').value, sel = root.querySelector('#ri-repl');
+      sel.innerHTML = '<option value="">Choose the piece…</option>' + (this.D.bySet[sid] || []).map(i => `<option value="${i.id}">${this._h(i.internal_code)} · ${this._h(this._name(i))}${i.manufacturer_serial ? ' · ' + this._h(i.manufacturer_serial) : ''}</option>`).join('');
+    };
+    const sync = () => {
+      serialEl.disabled = nsEl.checked; if (nsEl.checked) serialEl.value = '';
+      qtyWrap.classList.toggle('hidden', !nsEl.checked || (dest === 'set' && reason === 'replacement'));
+      if (!nsEl.checked) qtyEl.value = 1;
+      root.querySelector('#ri-set-wrap').classList.toggle('hidden', dest !== 'set');
+      root.querySelector('#ri-repl-wrap').classList.toggle('hidden', !(dest === 'set' && reason === 'replacement'));
+    };
+    chips('#ri-dest', v => { dest = v; }); chips('#ri-reason', v => { reason = v; });
+    nsEl.addEventListener('change', sync);
+    root.querySelector('#ri-set').addEventListener('change', fillRepl);
+    root.querySelector('#ri-name').addEventListener('change', () => {
+      const hits = this.D.models.filter(m => m.name.toLowerCase() === root.querySelector('#ri-name').value.trim().toLowerCase());
+      if (hits.length === 1 && !root.querySelector('#ri-code').value.trim() && hits[0].catalog_code) root.querySelector('#ri-code').value = hits[0].catalog_code;
+    });
+    sync();
+    root.querySelector('#ri-save').addEventListener('click', async e => {
+      const name = root.querySelector('#ri-name').value.trim(), code = root.querySelector('#ri-code').value.trim();
+      const serial = serialEl.value.trim(), noSerial = nsEl.checked, qty = noSerial ? Math.max(1, parseInt(qtyEl.value, 10) || 1) : 1;
+      if (!name) { UI.toast('The instrument needs a name', true); return; }
+      if (!serial && !noSerial) { UI.toast('Enter the engraved serial, or tick "No serial number is printed on it"', true); return; }
+      if (serial) {
+        const mid = (this.D.models.find(m => DB._modelKey(m.name, m.catalog_code) === DB._modelKey(name, code)) || {}).id;
+        const dup = mid && this.D.instruments.find(x => x.model_id === mid && (x.manufacturer_serial || '').toLowerCase() === serial.toLowerCase());
+        if (dup) { UI.toast(`That serial is already recorded on ${dup.internal_code}`, true); return; }
+      }
+      let d = { type: dest };
+      if (dest === 'set') {
+        d = { type: 'set', setId: root.querySelector('#ri-set').value, reason, replacesId: reason === 'replacement' ? root.querySelector('#ri-repl').value : null };
+        if (!d.setId) { UI.toast('Choose the set it goes into', true); return; }
+        if (reason === 'replacement' && !d.replacesId) { UI.toast('Choose the piece it replaces', true); return; }
+      }
+      const f = Object.assign({ name, code, serial, qty, notes: root.querySelector('#ri-notes').value.trim() }, this._readSource('ri'));
+      const ok = await this._run(e.target, 'Receive an instrument', who => DB.receiveInstruments(f, d, who), `${qty} instrument${qty === 1 ? '' : 's'} saved`, { noRefresh: true });
+      if (ok) { await this._refresh(); if (d.type === 'set') this._go('set', { setId: d.setId }); }
+    });
+  },
+
+  // ---------- ULTRASONIC LOAD ----------
+  async _drawUltrasonic() {
+    let machines = [];
+    try { machines = (await DB.listMachines('facility_equipment')).filter(m => /ultrasonic/i.test((m.label || '') + ' ' + m.machine_id)); } catch (_) {}
+    this._root().innerHTML = `
+      ${this._back('Inventory', 'list')}
+      ${this._header('Ultrasonic load', 'One entry per run. Add every set and every loose instrument that went in; each piece gets the cleaning in its history.')}
+      <div class="card card-pad" style="margin-bottom:16px;">
+        <div class="form-grid">
+          <div class="field"><label>Machine</label><select id="ul-machine">${machines.length ? machines.map(m => `<option value="${this._h(m.machine_id)}">${this._h(m.machine_id)} · ${this._h(m.label || '')}</option>`).join('') : '<option value="">(no ultrasonic machine set up)</option>'}</select></div>
+          <div class="field"><label>Minutes <span class="hint">optional</span></label><input type="number" id="ul-min" min="1"></div>
+          <div class="field"><label>Temperature °C <span class="hint">optional</span></label><input type="number" id="ul-temp" step="0.1"></div>
+          <div class="field"><label>Solution <span class="hint">optional</span></label><input id="ul-sol" placeholder="e.g. enzymatic detergent"></div>
+          <div class="field field-full"><label>Remarks <span class="hint">optional</span></label><input id="ul-rem"></div>
+          <div class="field field-full"><label>Add to the load</label>
+            <input id="ul-find" placeholder="Search a set or an instrument (code, name, serial)…" autocomplete="off">
+            <div id="ul-hits" style="margin-top:6px;display:flex;flex-direction:column;gap:4px;"></div></div>
+          <div class="field field-full"><label>In this load <span class="count" id="ul-count">0</span></label><div id="ul-chosen" class="radio-row"></div></div>
+        </div>
+        <div class="form-actions"><button class="btn btn-primary" id="ul-save">Save load</button></div>
+      </div>
+      <div class="section-title">Recent loads</div>
+      <div id="ul-recent" class="card card-pad">Loading…</div>`;
+    this._wireBack();
+    const root = this._root(), D = this.D;
+    const drawChosen = () => {
+      root.querySelector('#ul-count').textContent = this.S.ultra.length;
+      root.querySelector('#ul-chosen').innerHTML = this.S.ultra.length ? this.S.ultra.map((c, n) => {
+        const label = c.kind === 'set' ? (D.setById[c.id] ? `${D.setById[c.id].set_code} · ${D.setById[c.id].name} (${(D.bySet[c.id] || []).length} pcs)` : 'set')
+          : (D.instById[c.id] ? `${D.instById[c.id].internal_code} · ${this._name(D.instById[c.id])}` : 'instrument');
+        return `<button type="button" class="radio-chip active-good" data-rm="${n}">${this._h(label)} ✕</button>`;
+      }).join('') : '<span class="hint">Nothing added yet.</span>';
+      root.querySelectorAll('[data-rm]').forEach(b => b.addEventListener('click', () => { this.S.ultra.splice(+b.dataset.rm, 1); drawChosen(); }));
+    };
+    const find = root.querySelector('#ul-find'), hits = root.querySelector('#ul-hits');
+    const have = (kind, id) => this.S.ultra.some(c => c.kind === kind && c.id === id);
+    find.addEventListener('input', () => {
+      const q = find.value.trim().toLowerCase();
+      if (q.length < 2) { hits.innerHTML = ''; return; }
+      const sets = D.sets.filter(s => s.status === 'Active' && !have('set', s.id) && [s.set_code, s.name, s.manufacturer_case_number].join(' ').toLowerCase().includes(q)).slice(0, 5);
+      const insts = D.instruments.filter(i => this._active(i) && i.status !== 'Discard pending' && !have('instrument', i.id) && [i.internal_code, this._name(i), i.manufacturer_serial, this._code(i)].join(' ').toLowerCase().includes(q)).slice(0, 6);
+      hits.innerHTML = sets.map(s => `<button type="button" class="btn btn-sm" style="text-align:left;" data-add="set:${s.id}">Set · ${this._h(s.set_code)} · ${this._h(s.name)}</button>`).join('')
+        + insts.map(i => `<button type="button" class="btn btn-sm" style="text-align:left;" data-add="instrument:${i.id}">${this._h(i.internal_code)} · ${this._h(this._name(i))}${i.manufacturer_serial ? ' · ' + this._h(i.manufacturer_serial) : ''} · ${this._h(this._where(i))}</button>`).join('')
+        || '';
+      if (!sets.length && !insts.length) hits.innerHTML = '<div class="hint">Nothing matches.</div>';
+      hits.querySelectorAll('[data-add]').forEach(b => b.addEventListener('click', () => {
+        const [kind, id] = b.dataset.add.split(':'); this.S.ultra.push({ kind, id }); find.value = ''; hits.innerHTML = ''; drawChosen();
+      }));
+    });
+    drawChosen();
+    root.querySelector('#ul-save').addEventListener('click', async e => {
+      if (!this.S.ultra.length) { UI.toast('Add at least one set or instrument', true); return; }
+      const machine = root.querySelector('#ul-machine').value;
+      const load = {
+        machine_id: machine || null, duration_minutes: parseInt(root.querySelector('#ul-min').value, 10) || null,
+        temperature_c: root.querySelector('#ul-temp').value === '' ? null : Number(root.querySelector('#ul-temp').value),
+        solution: root.querySelector('#ul-sol').value.trim() || null, remarks: root.querySelector('#ul-rem').value.trim() || null
+      };
+      const items = this.S.ultra.map(c => c.kind === 'set' ? { set_id: c.id } : { instrument_id: c.id });
+      const who = await this._confirmAny('Log an ultrasonic load');
+      if (!who) return;
+      e.target.disabled = true;
+      try {
+        const r = await DB.addUltrasonicLoad(Object.assign(load, { staff_id: who.id, staff_name: who.name }), items);
+        UI.writeResultToast(r, `Load ${r.serial_number} saved`);
+        this.S.ultra = [];
+        await this._refresh();
+        this._go('list');
+      } catch (err) { e.target.disabled = false; UI.toast(this._err(err), true); }
+    });
+    try {
+      const loads = await DB.listUltrasonicLoads(15);
+      const el = document.getElementById('ul-recent');
+      if (!el) return;
+      el.innerHTML = loads.length ? loads.map((l, i) => `<div style="padding:9px 0;${i ? 'border-top:1px solid var(--line);' : ''}">
+        <strong>${this._h(l.serial_number)}</strong> · ${this._h(l.machine_id || 'no machine')} · ${(l.ultrasonic_load_items || []).length} item${(l.ultrasonic_load_items || []).length === 1 ? '' : 's'}
+        ${l.duration_minutes ? ` · ${l.duration_minutes} min` : ''}${l.temperature_c != null ? ` · ${l.temperature_c}°C` : ''}${l.solution ? ' · ' + this._h(l.solution) : ''}
+        <div class="hint">${this._h(l.staff_name)} · ${UI.fmtDateTime(l.created_at)}</div></div>`).join('') : '<div class="hint">No loads logged yet.</div>';
+    } catch (_) { const el = document.getElementById('ul-recent'); if (el) el.innerHTML = '<div class="hint">Could not load recent loads.</div>'; }
+  },
+
+  // ---------- DISCARD REQUESTS (superuser decides; never the requester) ----------
+  _drawDiscards() {
+    const D = this.D, me = Auth.currentStaff, isSuper = this._meIsSuper();
+    this._root().innerHTML = `
+      ${this._back('Inventory', 'list')}
+      ${this._header('Discard requests', 'A discard only takes effect when a superuser other than the person who asked approves it.')}
+      ${D.requests.length ? D.requests.map(r => {
+        const i = D.instById[r.instrument_id];
+        return `<div class="card card-pad" style="margin-bottom:10px;">
+          <strong>${i ? this._h(i.internal_code + ' · ' + this._name(i)) : 'Instrument'}</strong> ${i ? this._statusBadge(i.status) : ''}
+          <div style="margin:6px 0;">${this._h(r.reason)}</div>
+          <div class="hint">Requested by ${this._h(r.requested_by_name)} · ${UI.fmtDateTime(r.requested_at)}</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+            <button class="btn btn-sm" data-open="${r.instrument_id}">Open instrument</button>
+            ${isSuper ? `<button class="btn btn-primary btn-sm" data-approve="${r.id}">Approve</button><button class="btn btn-sm" data-reject="${r.id}">Reject</button>` : ''}
+          </div></div>`;
+      }).join('') : '<div class="card card-pad empty-state">No discard requests waiting.</div>'}
+      ${!isSuper && D.requests.length ? '<div class="hint">Only a superuser can approve or reject.</div>' : ''}`;
+    this._wireBack();
+    const root = this._root();
+    root.querySelectorAll('[data-open]').forEach(b => b.addEventListener('click', () => this._go('instrument', { instId: b.dataset.open })));
+    const decide = (approve) => (ev) => {
+      const req = D.requests.find(r => r.id === ev.currentTarget.dataset[approve ? 'approve' : 'reject']);
+      const i = D.instById[req.instrument_id];
+      UI.showModal(`
+        <h3>${approve ? 'Approve' : 'Reject'} the discard of ${this._h(i ? i.internal_code : 'this instrument')}</h3>
+        <div class="field"><label>Note <span class="hint">optional</span></label><textarea id="dd-note" rows="2"></textarea></div>
+        <div class="modal-actions"><button class="btn" id="dd-cancel">Cancel</button><button class="btn ${approve ? 'btn-danger' : 'btn-primary'}" id="dd-ok">${approve ? 'Approve discard' : 'Reject'}</button></div>`);
+      document.getElementById('dd-cancel').addEventListener('click', () => UI.closeModal());
+      document.getElementById('dd-ok').addEventListener('click', async () => {
+        const note = document.getElementById('dd-note').value.trim();
+        UI.closeModal();
+        const r = await AuditLog.superuserAction(approve ? 'Approve a discard' : 'Reject a discard', {
+          action: approve ? 'inventory.discard_approve' : 'inventory.discard_reject', targetType: 'instrument', targetId: req.instrument_id,
+          targetLabel: i ? `${i.internal_code} ${this._name(i)}` : null, reason: note || null, details: { request: req.id, requested_by: req.requested_by_name }
+        }, who => DB.decideDiscard(req, approve, note, who), {
+          filter: s => s.id !== req.requested_by_id,
+          hint: `${req.requested_by_name} asked for this discard, so a different superuser has to decide it.`,
+          emptyMessage: 'No other superuser is available to decide this request'
+        });
+        if (r && r.ok) { UI.toast(approve ? 'Discard approved' : 'Discard rejected'); await this._refresh(); if (this.D.requests.length) this._go('discards'); else this._go('list'); }
+      });
+    };
+    root.querySelectorAll('[data-approve]').forEach(b => b.addEventListener('click', decide(true)));
+    root.querySelectorAll('[data-reject]').forEach(b => b.addEventListener('click', decide(false)));
+  }
+};
